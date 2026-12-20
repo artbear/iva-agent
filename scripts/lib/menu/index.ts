@@ -38,6 +38,7 @@ import {
   systemGroup,
 } from "./groups.ts";
 import search from "./search.ts";
+import fast from "./fast.ts";
 import rich from "./rich.ts";
 import voice from "./voice.ts";
 import lang from "./lang.ts";
@@ -190,6 +191,7 @@ export const SCREENS = {
   gsch: scheduleGroup,
   gsys: systemGroup,
   srch: search,
+  fast,
   rich,
   voice,
   lang,

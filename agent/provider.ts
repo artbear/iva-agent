@@ -1,3 +1,4 @@
+import { readSettings } from "./lib/settings.ts";
 import {
   resolveOpenCodeProtocol,
   type OpenCodeProtocol,
@@ -407,7 +408,13 @@ export function clearCodexTurnStateCache(): void {
   codexTurnStateBySession.clear();
 }
 
-export const codexFetch: typeof fetch = async (input, init) => {
+type FastScope = "chat" | "background";
+export const codexFetch: typeof fetch = (input, init) => sendCodex(input, init);
+async function sendCodex(
+  input: Parameters<typeof fetch>[0],
+  init?: RequestInit,
+  fast = false,
+) {
   let headers = await codexRequestHeaders(init);
   let body = init?.body;
   let cacheSessionKey: string | null = null;
@@ -422,6 +429,8 @@ export const codexFetch: typeof fetch = async (input, init) => {
         cacheSessionKey = j.prompt_cache_key.trim();
       }
       j.store = false;
+      // Set on the final wire body: SDK model allowlists can drop priority.
+      if (fast) j.service_tier = "priority";
       delete j.previous_response_id;
       // eve 0.47+ инжектит это поле для моделей openai/*, приватный бэкенд подписки его не понимает
       // и отвечает 400.
@@ -462,7 +471,17 @@ export const codexFetch: typeof fetch = async (input, init) => {
   rememberCodexTurnState(cacheSessionKey, retry);
   if (retry.status === 401) throw codexAuthExpiredError();
   return retry;
-};
+}
+
+function reportTier(scope: FastScope, tier: unknown) {
+  const actual =
+    tier === "priority" || tier === "default" || tier === "flex"
+      ? tier
+      : "unknown";
+  console.info(
+    `Codex Fast: scope=${scope} requested=priority actual=${actual}`,
+  );
+}
 
 // Провайдер-опции codex на этапе СБОРКИ тела (не пост-фактум в codexFetch): store:false
 // и reasoning-усилие из THINKING_EFFORT по умолчанию; явные опции вызова сильнее.
@@ -496,6 +515,7 @@ export const codexFetch: typeof fetch = async (input, init) => {
 // вызовом его wrapStream.
 export function codexProviderOptions(
   sessionId?: string,
+  fast?: FastScope,
 ): LanguageModelMiddleware {
   const promptCacheKey = wireSessionId(sessionId);
   return {
@@ -518,11 +538,30 @@ export function codexProviderOptions(
           },
         },
       }),
-    wrapGenerate: (options) =>
-      generateViaStream(
+    async wrapStream({ doStream }) {
+      const result = await doStream();
+      if (!fast) return result;
+      return {
+        ...result,
+        stream: result.stream.pipeThrough(
+          new TransformStream<ModelStreamPart, ModelStreamPart>({
+            transform(part, controller) {
+              if (part.type === "finish")
+                reportTier(fast, part.providerMetadata?.openai?.serviceTier);
+              controller.enqueue(part);
+            },
+          }),
+        ),
+      };
+    },
+    wrapGenerate: async (options) => {
+      const result = await generateViaStream(
         () => modelFirstChunkDeadlineMiddleware.wrapStream!(options),
         options.params.abortSignal,
-      ),
+      );
+      if (fast) reportTier(fast, result.providerMetadata?.openai?.serviceTier);
+      return result;
+    },
   };
 }
 
@@ -533,15 +572,22 @@ export function codexProviderOptions(
 export function makeCodexModel(
   model: string = providerConfig.textModel,
   sessionId?: string,
+  scope?: FastScope,
 ) {
+  const fast =
+    scope &&
+    readSettings(join(dataDir(), "settings.json"))[`codexFast_${scope}`] ===
+      true
+      ? scope
+      : undefined;
   const openai = createOpenAI({
     baseURL: CODEX_BASE_URL,
     apiKey: "chatgpt-subscription",
-    fetch: codexFetch,
+    fetch: fast ? (input, init) => sendCodex(input, init, true) : codexFetch,
   });
   return wrapLanguageModel({
     model: openai.responses(model),
-    middleware: codexProviderOptions(sessionId),
+    middleware: codexProviderOptions(sessionId, fast),
   });
 }
 
@@ -952,6 +998,7 @@ const liveWireObserver = (model: string): LanguageModelMiddleware => ({
  * для хода коллеги — любой провайдер из MODEL_PROVIDER_NAMES).
  */
 export function makeTextModel(options: {
+  fastScope?: FastScope;
   provider?: ModelProviderName;
   model?: string;
   sessionId?: string;
@@ -969,6 +1016,7 @@ export function makeTextModel(options: {
       options.usage,
       targetProvider,
       options.env,
+      options.fastScope,
     ),
     middleware: [
       repeatGuardMiddleware,
@@ -1215,13 +1263,15 @@ function makeBareTextModel(
   usage?: UsageLabel,
   targetProvider: ModelProviderName = providerName,
   env: NodeJS.ProcessEnv = process.env,
+  fastScope?: FastScope,
 ) {
   // Codex-подписка говорит на Responses API — отдельная модель-фабрика (@ai-sdk/openai).
   // Claude-подписка — тоже своя модель: рукописная LanguageModelV4 поверх Claude Code CLI
   // (stream-json), потому что API-адреса у неё нет вовсе.
   // Antigravity — официальный немодифицированный `agy acp` (ACP v1, ADR-0034).
   // Go выбирает провод явно; остальные API-ключи говорят chat/completions.
-  if (targetProvider === "codex") return makeCodexModel(model, sessionId);
+  if (targetProvider === "codex")
+    return makeCodexModel(model, sessionId, fastScope);
   if (targetProvider === "claude")
     return makeClaudeCliModel(model, {
       sessionId,

@@ -41,6 +41,7 @@ test("background model: authenticated helper, Watch, Brief and Insight share mod
         `${side}/${kind}`,
       );
       assert.equal(choice.contextWindow, 8000);
+      assert.equal(choice.fastScope, kind ? "background" : "chat");
       assert.equal(choice.sessionId, "background-fixture");
       assert.equal(
         stepModelChoice(context(kind, "telegram", side)).model,

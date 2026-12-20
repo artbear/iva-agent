@@ -145,6 +145,7 @@ test("every one of the 16 legacy items, Colleagues, Plugins, and menu-style swit
       gm: [
         ["🧠 Модель", "iva_menu:mdl"],
         ["🤔 Размышления", "iva_menu:thk"],
+        ["⚡ Codex Fast", "iva_menu:fast:o"],
         ["🔍 Поиск", "iva_menu:srch:o"],
         ["🔀 Новые сообщения", "iva_menu:turn:o"],
         ["‹ Меню", "iva_menu:r:o"],
@@ -319,7 +320,13 @@ test("createMenu engine navigates from root into every one of the 16 legacy item
     const walk: Array<[string, string[]]> = [
       [
         "gm",
-        ["iva_menu:mdl", "iva_menu:thk", "iva_menu:srch:o", "iva_menu:turn:o"],
+        [
+          "iva_menu:mdl",
+          "iva_menu:thk",
+          "iva_menu:fast:o",
+          "iva_menu:srch:o",
+          "iva_menu:turn:o",
+        ],
       ],
       [
         "gc",
@@ -355,7 +362,7 @@ test("createMenu engine navigates from root into every one of the 16 legacy item
       assert.equal(st.screen, "r");
     }
 
-    assert.equal(visitedLeaves, 17); // 16 legacy items + Colleagues
+    assert.equal(visitedLeaves, 18); // 16 legacy items + Colleagues + Codex Fast
     assert.deepEqual(handoffs, ["mdl", "thk"]);
 
     // Toggle Colleagues via Connections → Colleagues → On → Off.

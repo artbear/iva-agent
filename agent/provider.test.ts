@@ -2275,7 +2275,7 @@ await test("codex без сессии: prompt_cache_key — один ID проц
 // /responses и как SSE Responses API становится результатом generateText.
 // compactMessages imported from eve/core/compaction above.
 
-function codexSse(text: string): Response {
+function codexSse(text: string, tier?: string): Response {
   const message = {
     type: "message",
     id: "msg_1",
@@ -2284,6 +2284,7 @@ function codexSse(text: string): Response {
     content: [{ type: "output_text", text, annotations: [] }],
   };
   const response = {
+    service_tier: tier,
     id: "resp_1",
     object: "response",
     created_at: 1,
@@ -2521,4 +2522,55 @@ await test("codex: generateText с молчащим потоком обрыва�
   await waitForImmediate();
   await rejected;
   assert.equal(providerSignal?.aborted, true);
+});
+
+await test("Codex Fast: scopes are independent; only response metadata verifies priority", async (t) => {
+  const dir = installCodexAuth(t, Date.now());
+  const codex = await loadProviderAs("codex");
+  const logs: string[] = [];
+  t.mock.method(console, "info", (line: string) => logs.push(line));
+  const bodies = captureRequests(
+    t,
+    [undefined, "default", undefined, "priority", undefined].map(
+      (tier) => () => codexSse("ok", tier),
+    ),
+  );
+  async function call(scope: "chat" | "background", stream = false) {
+    const model = codex.makeTextModel({
+      fastScope: scope,
+      chatModelSeesImages: () => Promise.resolve(false),
+    });
+    const options = { model, prompt: "hi", maxRetries: 0 };
+    assert.equal(
+      stream
+        ? await streamText(options).text
+        : (await generateText(options)).text,
+      "ok",
+    );
+  }
+  await call("chat");
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify({ codexFast_chat: true }),
+  );
+  await call("chat", true);
+  await call("background");
+  writeFileSync(
+    join(dir, "settings.json"),
+    JSON.stringify({ codexFast_background: true }),
+  );
+  await call("background");
+  await call("background", true);
+  assert.deepEqual(
+    bodies.map((b) => b.service_tier),
+    [undefined, "priority", undefined, "priority", "priority"],
+  );
+  assert.deepEqual(
+    logs.filter((l) => l.startsWith("Codex Fast:")),
+    [
+      "Codex Fast: scope=chat requested=priority actual=default",
+      "Codex Fast: scope=background requested=priority actual=priority",
+      "Codex Fast: scope=background requested=priority actual=unknown",
+    ],
+  );
 });

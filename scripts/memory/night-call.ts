@@ -110,6 +110,7 @@ export let modelSuccessAt: number | undefined;
 
 export const nightModelName = providerConfig.textModel;
 const model = makeTextModel({
+  fastScope: "background",
   chatModelSeesImages: () => Promise.resolve(false),
 });
 const SYSTEM =

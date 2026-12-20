@@ -56,6 +56,7 @@ function makeGroup(
 export const modelGroup = makeGroup("🧠 Model", "🧠 Модель", () => [
   { en: "🧠 Model", ru: "🧠 Модель", data: "iva_menu:mdl" },
   { en: "🤔 Thinking", ru: "🤔 Размышления", data: "iva_menu:thk" },
+  { en: "⚡ Codex Fast", ru: "⚡ Codex Fast", data: "iva_menu:fast:o" },
   { en: "🔍 Search", ru: "🔍 Поиск", data: "iva_menu:srch:o" },
   { en: "🔀 New messages", ru: "🔀 Новые сообщения", data: "iva_menu:turn:o" },
 ]);

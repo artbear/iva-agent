@@ -47,6 +47,7 @@ export function stepModelChoice(
             )
           : providerContextWindow(targetProvider, model);
       return Object.freeze({
+        fastScope: undefined,
         provider: targetProvider,
         model,
         contextWindow,
@@ -63,6 +64,15 @@ export function stepModelChoice(
       });
     }
   }
+  // Scheduled turns may share the chat model, but must not inherit its priority.
+  const fastScope = [
+    ctx.session.auth?.initiator,
+    ctx.session.auth?.current,
+  ].some(
+    (auth) => auth?.authenticator === "iva-bearer" && auth.attributes?.iva_turn,
+  )
+    ? "background"
+    : "chat";
   const helperModel = usesHelperModel(ctx);
   const model = helperModel
     ? process.env.HELPER_MODEL === undefined
@@ -77,6 +87,7 @@ export function stepModelChoice(
         )
       : cfg.contextWindow;
   return Object.freeze({
+    fastScope,
     provider: providerName,
     model,
     contextWindow,
