@@ -280,6 +280,12 @@ def main() -> None:
     async def amain() -> None:
         from tool_contracts import install_tool_contracts
 
+        # Both tools call ExportChatInviteRequest despite readOnlyHint=True.
+        if runtime._get_exposed_tools_mode() == "read-only":
+            for tool in await mcp.list_tools():
+                if tool.name in {"export_chat_invite", "get_invite_link"}:
+                    mcp.remove_tool(tool.name)
+
         repaired = await install_tool_contracts(mcp, vars(telegram_mcp.tools), get_client)
         print(
             f"telegram-userbot: nullable signatures repaired for {len(repaired['nullable'])} tools",
