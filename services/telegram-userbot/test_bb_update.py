@@ -30,6 +30,18 @@ class UpdateButton(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         return rows[0]
 
+    def test_owner_command_redelivery(self):
+        packet = dict(self.packet)
+        del packet["action"]
+        packet["input"] = dict(target="personal", op="threads.create", project="iva", text="task")
+        receipt = self.adapter.submit(packet)
+        self.start()
+        self.assertEqual(self.adapter.submit(packet), receipt)
+        packet["input"]["text"] = "changed"
+        with self.assertRaises(ValueError):
+            self.adapter.submit(packet)
+        self.assertEqual(self.row()["phase"], "submit")
+
     async def test_fixed_task_and_topic(self):
         receipt = self.adapter.submit(self.packet)
         self.assertRegex(receipt, r"^P-[a-f0-9]{12}$")

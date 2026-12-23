@@ -2150,3 +2150,47 @@ await test("arrival snapshot survives completion during acceptance; Stop takes p
     if (!stopped) assert.match(wire, /Check the history.*before repeating/u);
   }
 });
+
+await test("BB binds a mixed turn to the separate owner message only", async () => {
+  const { effects } = harness();
+  const base = {
+    chat: { id: 42, type: "private" },
+    from: { id: 42, is_bot: false },
+  };
+  const forwarded = {
+    ...base,
+    message_id: 31,
+    forward_origin: channelPost,
+    text: "Покажи проекты рабочего ББ",
+  };
+  const direct = { ...base, message_id: 32, text: "Покажи проекты личного ББ" };
+  const run = (parts: Record<string, unknown>[]) =>
+    inbound.runTelegramInbound(
+      message({ ...parts[0], iva_parts: parts }),
+      effects,
+    );
+  for (const parts of [
+    [forwarded, direct],
+    [direct, forwarded],
+  ]) {
+    const attrs = (await run(parts))?.auth?.attributes;
+    assert.equal(attrs?.untrusted_source, "true");
+    assert.equal(attrs?.bb_message_id, "32");
+    assert.match(
+      attrs?.bb_command ?? "",
+      /^Подтверждаю ББ personal projects\.list /u,
+    );
+  }
+  const conflicting = await inbound.runTelegramInbound(
+    message({ ...direct, forward_origin: channelPost, iva_parts: [direct] }),
+    effects,
+  );
+  assert.equal(conflicting?.auth?.attributes.bb_command, undefined);
+  for (const parts of [
+    [forwarded],
+    [forwarded, { ...direct, text: "ок" }],
+    [forwarded, { ...direct, from: { id: 43, is_bot: false } }],
+  ]) {
+    assert.equal((await run(parts))?.auth?.attributes.bb_command, undefined);
+  }
+});

@@ -10,6 +10,7 @@ import {
   TELEGRAM_PEER_BOT_FROM_FIELD,
   type PeerBotOrigin,
 } from "../../packages/telegram-bots/index.ts";
+import { bbSource } from "./bb-command.ts";
 import { tr } from "./i18n.ts";
 import { hasInboundAttackSignal, sanitizeInbound } from "./security-gate.ts";
 import { allowedTelegramUsers } from "./telegram-allowlist.ts";
@@ -911,8 +912,14 @@ export async function runTelegramInbound(
   }
 
   // Обёртка диспатчащих return'ов: preContext едет ПЕРЕД остальным контекстом хода.
-  const auth = () =>
-    buildAuth(message, effects.botId, peerOrigin, untrustedSource);
+  const auth = () => {
+    const identity = buildAuth(message, effects.botId, peerOrigin, untrustedSource);
+    if (identity && !peerOrigin) {
+      const source = bbSource(message, partsRaw, selfBotId);
+      if (source) Object.assign(identity.attributes, source);
+    }
+    return identity;
+  };
   const withPre = (res: TelegramInboundTurn): TelegramInboundTurn =>
     preContext.length
       ? { ...res, context: [...preContext, ...(res.context ?? [])] }

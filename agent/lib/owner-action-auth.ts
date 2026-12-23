@@ -1057,6 +1057,20 @@ function actionContextOfAuth(auth: TurnAuthLike | null | undefined): string | nu
 export function ownerChatOriginOf(
   ctx: TurnContextLike | null | undefined,
 ): OwnerChatOrigin | null {
+  for (const actor of [
+    ctx?.session?.auth?.initiator,
+    ctx?.session?.auth?.current,
+  ]) {
+    const source = actor?.attributes?.untrusted_source;
+    if (source === true || source === "true") return null;
+  }
+  return privateChatOriginOf(ctx);
+}
+
+// Transport identity only. BB checks the separate message and exact operation itself.
+export function privateChatOriginOf(
+  ctx: TurnContextLike | null | undefined,
+): OwnerChatOrigin | null {
   if (!ctx?.session?.auth) return null;
   if (isHelperTurn(ctx)) return null;
   if (isTurnUntrustedData(ctx)) return null;
@@ -1075,14 +1089,12 @@ export function ownerChatOriginOf(
   for (const attrs of [init.attributes, current.attributes]) {
     const turn = attrs?.iva_turn;
     if (turn !== undefined && turn !== "chat") return null;
-    if (attrs?.untrusted_source === true || attrs?.untrusted_source === "true") {
-      return null;
-    }
   }
   const chatId = init.attributes?.chat_id;
   if (typeof chatId !== "string" || chatId.trim().length === 0) return null;
   const principalId =
-    typeof current.principalId === "string" && current.principalId.trim().length > 0
+    typeof current.principalId === "string" &&
+    current.principalId.trim().length > 0
       ? current.principalId.trim()
       : chatId.trim();
   return {
