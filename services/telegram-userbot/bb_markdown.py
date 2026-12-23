@@ -182,6 +182,17 @@ def notice(target, label, text):
     return f"*{server(target)}* · {escape(text)}\nЗаявка {code(label)}"
 
 
+def outcome(target, thread, kind, text):
+    titles = {"answer": "Итог", "error": "Ошибка", "question": "Нужен ваш ответ"}
+    title = f"*{server(target)} · {titles[kind]}*"
+    pages = [part.strip() for part, _ in pack(body(text), "") if part.strip()]
+    if not pages:
+        pages = [escape(text)]
+    for n, page in enumerate(pages, 1):
+        part = f" · {n}/{len(pages)}" if len(pages) > 1 else ""
+        yield f"{title}{part}\nТред {code(thread)}\n\n{page}"
+
+
 def reply(target, label, cmd, data, thread=None):
     """Возвращает только готовые к отправке сообщения или одну подпись файла."""
     title = f"*{server(target)} · {TITLES[cmd['op']]}*"
