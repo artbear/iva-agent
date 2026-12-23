@@ -348,8 +348,15 @@ export function updateOfferActionLines(locale: string, what: string): string {
   const ru = locale === "ru";
   const update = ru ? "⬆️ Обновить" : "⬆️ Update";
   const later = ru ? "Позже" : "Later";
+  const action = process.env.IVA_UPDATE_HANDLER
+    ? ru
+      ? `запросить обновление до ${what}`
+      : `request the update to ${what}`
+    : ru
+      ? `поставить ${what}`
+      : `install ${what}`;
   return [
-    `${button(update, "iva_update:do", "success")} — ${ru ? `поставить ${what}` : `install ${what}`}`,
+    `${button(update, "iva_update:do", "success")} — ${action}`,
     `${button(later, "iva_update:skip")} — ${ru ? "напомню завтра" : "I'll remind you tomorrow"}`,
   ].join("\n\n");
 }
@@ -360,6 +367,10 @@ export function updateOfferActionLines(locale: string, what: string): string {
  * (решение владельца 13.09.2026), и обещать обратное нельзя.
  */
 export function updateKeepsLine(locale: string): string {
+  if (process.env.IVA_UPDATE_HANDLER)
+    return locale === "ru"
+      ? "Кнопка отправит заявку во внешнюю систему обновления."
+      : "The button submits a request to the external update handler.";
   return locale === "ru"
     ? "Настройки, память и ваши скиллы на месте. Правки в коде Ивы не переносятся."
     : "Settings, memory and your skills stay in place. Edits to Iva's own code are not carried over.";
@@ -377,9 +388,10 @@ export function updateOffer(
   const head = ru
     ? `⬆️ Доступна новая версия Ивы\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`
     : `⬆️ A new Iva version is available\n\nv${escapeRichText(String(localVersion))} → v${escapeRichText(String(remoteVersion))}`;
-  const tail = updaterTooOld
-    ? repairInstructions(locale)
-    : updateKeepsLine(locale);
+  const tail =
+    updaterTooOld && !process.env.IVA_UPDATE_HANDLER
+      ? repairInstructions(locale)
+      : updateKeepsLine(locale);
   // Кнопки — строки самого сообщения: каждая рядом со своим пояснением (контракт rich).
   const actions = updateOfferActionLines(
     locale,

@@ -18,6 +18,16 @@ from pathlib import Path
 
 import bb_markdown
 
+# Кнопка передаёт только происхождение. Ни чат, ни модель не выбирают адресат и задание.
+UPDATE_TASK = """Обнови форк Ивы до последнего стабильного релиза smixs/iva-agent на main.
+Проверь URL обоих репозиториев и SHA, стабильную метку и её принадлежность main. Не бери beta или непомеченный HEAD.
+Сохрани все правки в ББ и на сервере, включая незакоммиченные и неотслеживаемые файлы. Подготовь проверяемую точку отката кода, сборки, настроек, данных и vault вне рабочего дерева. Не публикуй резервные копии.
+Интегрируй релиз через git merge в актуальный main artbear/iva-agent. Сохрани доработки форка, включая маршрутизацию Telegram, мост ББ и кнопку обновления. При неоднозначных конфликтах остановись и спроси владельца.
+Собери и протестируй результат, имитируя ББ без создания тредов. Проверь весь публикуемый diff и коммиты на секреты и личные данные. При проблемах остановись.
+Сделай push только в artbear/iva-agent main без force, сверь SHA удалённого main. Не публикуй ничего в upstream.
+Обнови сервер из проверенного коммита только для developer checkout с .iva-dev. Не запускай штатный updater, repair, установщик или кнопку обновления. Если переход ещё не выполнен, остановись до изменения сервера.
+При остановленных писателях учти миграции релиза, собери, запусти службы, сверь SHA сервера, проверь здоровье Ивы, Telegram, мост ББ, таймеры и обнаружение релизов. При сбое восстанови согласованную копию и проверь её. Отчитайся об итогах, SHA, проверках и откате."""
+
 SIZE = 5 * 1024 * 1024
 CHUNK = 128 * 1024
 HEX = r"[0-9a-f]{64}"
@@ -203,12 +213,14 @@ class Adapter:
         return result["result"]
 
     def submit(self, packet):
-        require(set(packet) == {"owner", "bot", "topic", "message", "input"})
+        update = packet.get("action") == "update"
+        require(set(packet) == {"owner", "bot", "topic", "message", "action" if update else "input"})
         require(packet["owner"] == str(self.owner) and packet["bot"] == str(self.bot))
         require(re.fullmatch("0|[1-9][0-9]{0,15}", packet["topic"]))
         require(re.fullmatch("[1-9][0-9]{0,15}", packet["message"]))
         source = sha(f"{self.bot}:{self.owner}:{packet['topic']}")
-        cmd = packet["input"].copy()
+        cmd = ({"target": "personal", "op": "threads.create", "project": "iva", "text": UPDATE_TASK}
+               if update else packet["input"].copy())
         target = cmd.pop("target")
         # Все темы владельца используют права базового канала, если нет явной настройки.
         # Тема ответа относится только к заявке и не открывает BB доступ к истории Telegram.
@@ -237,8 +249,8 @@ class Adapter:
             require(self.db.execute("SELECT count(*) FROM outgoing WHERE body IS NOT NULL").fetchone()[0] < 60)
             self.db.execute("""INSERT INTO outgoing
                 (id,channel,target,fingerprint,body,phase,expires,due,project_topic)
-                VALUES(?,?,?,?,?,'submit',?,?,?)""",
-                (key, channel, target, fingerprint, body, now + 900, now, reply_topic))
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (key, channel, target, fingerprint, body, "submit_once" if update else "submit", now + 900, now, reply_topic))
         return self.alias(target, key)
 
     @staticmethod
@@ -305,6 +317,12 @@ class Adapter:
             return
         cmd = json.loads(row["body"])
         require(cmd["op"] not in {"threads.create", "threads.send"} or route.get("write") is True)
+        if phase == "submit_once":
+            # SQLite в autocommit. Даже при падении между записью и HTTP разрешена только сверка.
+            claimed = self.db.execute("UPDATE outgoing SET phase='check' WHERE id=? AND phase='submit_once'", (key,))
+            if not claimed.rowcount:
+                return
+            phase = "submit"
         result = await self.exchange(row, phase, **({"command": cmd} if phase == "submit" else {}))
         state = result["state"]
         if state in {"running", "unknown"}:
@@ -502,7 +520,7 @@ class Adapter:
 
     def cleanup(self):
         now = time.time()
-        self.db.execute("UPDATE outgoing SET phase='expired',body=NULL WHERE expires<=? AND phase IN ('submit','check','ack')", (now,))
+        self.db.execute("UPDATE outgoing SET phase='expired',body=NULL WHERE expires<=? AND phase IN ('submit','submit_once','check','ack')", (now,))
         self.db.execute("UPDATE incoming SET receipt=NULL WHERE expires<=? AND receipt IS NOT NULL", (now,))
         for table in ("incoming", "outgoing"):
             self.db.execute("DELETE FROM "+table+" WHERE expires<?", (now - 30*86400,))
@@ -531,7 +549,7 @@ class Adapter:
     async def forward(self, target):
         while True:
             row = self.db.execute(
-                "SELECT * FROM outgoing WHERE target=? AND phase IN ('submit','check','ack') AND due<=? AND expires>? ORDER BY due LIMIT 1",
+                "SELECT * FROM outgoing WHERE target=? AND phase IN ('submit','submit_once','check','ack') AND due<=? AND expires>? ORDER BY due LIMIT 1",
                 (target, time.time(), time.time())).fetchone()
             if not row:
                 await asyncio.sleep(1)
@@ -543,7 +561,7 @@ class Adapter:
                 denied = isinstance(error, urllib.error.HTTPError) and error.code == 403
                 self.db.execute("UPDATE outgoing SET due=?,notified=1 WHERE id=?", (time.time()+15, row["id"]))
                 if denied:
-                    self.db.execute("UPDATE outgoing SET phase='rejected',body=NULL WHERE id=? AND phase IN ('submit','check')", (row["id"],))
+                    self.db.execute("UPDATE outgoing SET phase='rejected',body=NULL WHERE id=? AND phase IN ('submit','submit_once','check')", (row["id"],))
                 if not row["notified"] and row["channel"] in self.routes:
                     text = "Отказано." if denied else "Канал недоступен. Проверьте состояние заявки в BB."
                     with suppress(Exception):

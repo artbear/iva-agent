@@ -73,6 +73,7 @@ import {
   type ResetIntentPhase,
 } from "../lib/telegram-reset-intent.ts";
 import { deliverDirectUpdate } from "./routing.ts";
+import { requestBBUpdate } from "./bb-update.ts";
 import { parseUpdateCallbackData } from "./update-callback.ts";
 import {
   handleUpdateCallback,
@@ -778,7 +779,8 @@ const CALLBACK_HANDLERS: Record<
   CallbackKind,
   (context: CallbackContext) => Claim
 > = {
-  update: ({ callback }) => handleUpdateCallback(callback),
+  update: ({ callback }) =>
+    handleUpdateCallback(callback, { "bb-personal": requestBBUpdate }),
   // Wizard errors must not escape and crash the bridge. A failed handler returns
   // false so the callback enters durable inbox ownership before offset advances.
   wizard: ({ callback }) =>

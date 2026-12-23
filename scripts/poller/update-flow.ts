@@ -1,3 +1,5 @@
+import { ownerChat } from "../../packages/notification-chat/index.ts";
+import type { TelegramCallbackQuery } from "../lib/telegram-queue.ts";
 import { serviceManager } from "../lib/service-manager.ts";
 import { execFile, spawn } from "node:child_process";
 import { basename, join } from "node:path";
@@ -51,12 +53,12 @@ type UpdateCheckOptions = {
   force?: boolean;
 };
 type TelegramMessage = { message_id: number };
-type UpdateCallbackQuery = {
-  id: string;
-  from?: { id?: string | number };
-  message?: { chat?: { id?: string | number }; message_id?: number };
-  data: string;
-};
+type UpdateCallbackQuery = TelegramCallbackQuery & { data: string };
+export type UpdateButtonHandler = (tap: {
+  owner: string;
+  topic: number;
+  messageId: number;
+}) => Promise<string>;
 type LaunchResult = { ok: boolean; msg: string };
 type ErrorLike = { message?: unknown };
 
@@ -170,6 +172,13 @@ export async function handleUpdateCheck(
     force = false,
   }: UpdateCheckOptions = {},
 ): Promise<boolean> {
+  if (force && process.env.IVA_UPDATE_HANDLER)
+    return messageEditSucceeded(
+      await reply(
+        chatId,
+        tr("Local rebuild disabled.", "Локальная пересборка отключена."),
+      ),
+    );
   const status = (await reply(
     chatId,
     force
@@ -289,6 +298,7 @@ async function removeStaleUpdateJobs(): Promise<void> {
 // Inline-button taps for the /update flow. Handled by the bridge; never delivered to eve.
 export async function handleUpdateCallback(
   cq: UpdateCallbackQuery,
+  handlers: Readonly<Record<string, UpdateButtonHandler>> = {},
 ): Promise<boolean> {
   const parsed = parseUpdateCallbackData(cq.data);
   const senderId = cq.from?.id;
@@ -300,8 +310,39 @@ export async function handleUpdateCallback(
     log("ignored invalid update callback data");
     return false;
   }
-  if (from === null) return false;
+  const name = process.env.IVA_UPDATE_HANDLER;
+  if (from === null) return parsed.action === "do" && Boolean(name);
   if (ALLOWED.size === 0 || !ALLOWED.has(from)) return true; // explicit terminal drop for a known untrusted sender
+  if (parsed.action === "do" && name) {
+    const topic = cq.message?.message_thread_id ?? 0;
+    if (
+      from !== ownerChat() ||
+      !/^[1-9]\d*$/u.test(from) ||
+      cq.from?.is_bot !== false ||
+      cq.message?.chat?.type !== "private" ||
+      String(chatId) !== from ||
+      messageId === undefined ||
+      !Number.isSafeInteger(messageId) ||
+      messageId <= 0 ||
+      !Number.isSafeInteger(topic) ||
+      topic < 0
+    )
+      return true;
+    let text: string;
+    try {
+      if (!Object.hasOwn(handlers, name)) throw new Error("Unknown handler");
+      text = await handlers[name]({ owner: from, topic, messageId });
+    } catch {
+      text = tr(
+        "Request unconfirmed. Check its status before retrying. No local update was started.",
+        "Заявка не подтверждена. Перед повтором проверьте её статус. Локальное обновление не запускалось.",
+      );
+    }
+    // Delivery of a receipt can fail after acceptance. Never hand this tap to the agent.
+    if (!messageEditSucceeded(await edit(from, messageId, text)))
+      log("update request notice could not be displayed");
+    return true;
+  }
   if (parsed.action === "skip") {
     // Правка несёт новый markdown целиком: кнопки предложения жили в тексте, а снимать
     // прежнюю клавиатуру (пустым рядом) больше не нужно — её просто нет.
@@ -845,7 +886,8 @@ export async function reconcileUpdateJobs({
       if (!job) continue;
       const outcome = outcomeOf(job);
       if (!outcome) {
-        await retryInterruptedUpdate(path, job, launchImpl);
+        if (!process.env.IVA_UPDATE_HANDLER)
+          await retryInterruptedUpdate(path, job, launchImpl);
         watchers.push(watchUpdateJob(path, job, { root, tickMs, graceMs }));
         continue;
       }
