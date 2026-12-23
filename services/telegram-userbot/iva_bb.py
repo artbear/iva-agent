@@ -8,6 +8,7 @@ import os
 import logging
 import re
 import secrets
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -188,6 +189,10 @@ class Adapter:
                 name TEXT, channel TEXT, target TEXT, thread TEXT, PRIMARY KEY(name,channel,target));
             CREATE TABLE IF NOT EXISTS bindings(
                 channel TEXT PRIMARY KEY, topic INTEGER, proof TEXT, deadline INTEGER, verified INTEGER);
+            CREATE TABLE IF NOT EXISTS watches(
+                id TEXT PRIMARY KEY, thread TEXT NOT NULL, due REAL, created INTEGER NOT NULL,
+                waiting INTEGER, event TEXT, part INTEGER DEFAULT 0, sending INTEGER DEFAULT 0,
+                message_id INTEGER);
             UPDATE outgoing SET phase='unknown',body=NULL WHERE phase='sending';
         """)
         if "project_topic" not in {row["name"] for row in db.execute("PRAGMA table_info(outgoing)")}:
@@ -343,6 +348,7 @@ class Adapter:
                     item["thread"] = self.link(row, item["thread"])
             thread = cmd.get("thread")
             if cmd["op"] in {"threads.status", "threads.create", "threads.send"}:
+                require(thread is None or thread == data["thread"])
                 thread = data["thread"]
             pages = bb_markdown.reply(row["target"], label, cmd, data, self.link(row, thread) if thread else None)
         else:
@@ -352,6 +358,9 @@ class Adapter:
         # Оба BB используют один чат. Отправляем части подряд, отмечая начало после ожидания.
         async with self.delivery_lock:
             require(time.time() < row["expires"])
+            if state == "done" and cmd["op"] in {"threads.create", "threads.send"}:
+                # Сначала сохраняем привязку. Сбой отправки квитанции не отменяет поручение.
+                self.track(row, thread, cmd["op"] == "threads.create")
             self.db.execute("UPDATE outgoing SET phase='sending',body=NULL WHERE id=?", (key,))
             try:
                 for index, text in enumerate(pages):
@@ -363,6 +372,141 @@ class Adapter:
                 self.db.execute("UPDATE outgoing SET phase='unknown' WHERE id=?", (key,))
                 raise
             self.db.execute("UPDATE outgoing SET phase=? WHERE id=?", ("ack" if state == "done" else state, key))
+
+    def track(self, row, thread, created):
+        require(re.fullmatch(THREAD, thread))
+        self.db.execute("INSERT OR IGNORE INTO watches(id,thread,due,created) VALUES(?,?,?,?)",
+                        (row["id"], thread, time.time() + 5, created))
+
+    async def probe(self, row, op, **options):
+        # BB кэширует снимок по ID. У каждого чтения собственная заявка без очереди Telegram.
+        query = {"target": row["target"], "channel": row["channel"], "id": secrets.token_hex(32)}
+        cmd = {"op": op, "thread": row["thread"], **options}
+        result = await self.exchange(query, "submit", command=cmd)
+        if result["state"] == "rejected":
+            raise PermissionError()
+        require(result["state"] == "done")
+        data = json.loads(result["data"])
+        await self.exchange(query, "ack")
+        return data
+
+    async def turn(self, row):
+        """Последняя видимая реплика между меткой заявки и следующим поручением."""
+        marker = "[iva-bb/" + row["id"] + "]"
+        answer, newer, before = None, False, None
+        while True:
+            # У BB бюджет 12 000 единиц UTF-16 на страницу и 3 000 на реплику.
+            # При большем лимите последняя реплика может оборваться внутри метки.
+            page = await self.probe(row, "threads.read", limit=4, **({"before": before} if before else {}))
+            for msg in reversed(page["messages"]):
+                require(number(msg["seq"]) and (before is None or msg["seq"] < before))
+                if msg["author"] == "user":
+                    if msg["text"].partition("\n")[0] == marker:
+                        return answer, newer
+                    newer, answer = True, None
+                elif msg["author"] == "assistant" and answer is None and msg["text"].strip():
+                    answer = msg
+            cursor = page.get("before")
+            if cursor is None:
+                # У продолжения в очереди ещё нет события client/turn/requested.
+                return None
+            require(number(cursor) and (before is None or cursor < before))
+            before = cursor
+
+    def finish(self, row):
+        self.db.execute("UPDATE watches SET due=NULL WHERE id=?", (row["id"],))
+
+    async def publish(self, row, kind, text, seq=0):
+        key = row["id"]
+        thread = self.alias(row["target"], sha(row["thread"]))
+        pages = list(bb_markdown.outcome(row["target"], thread, kind, text))
+        event = sha(dump([kind, seq, pages]))
+        async with self.delivery_lock:
+            if row["event"] != event:
+                self.db.execute("UPDATE watches SET event=?,part=0,sending=0,message_id=NULL WHERE id=?", (event, key))
+            elif row["sending"]:
+                logging.warning("iva-bb watch %s %s delivery unknown, part %d",
+                                row["target"], key[:12], row["part"] + 1)
+            for index, page in enumerate(pages):
+                if row["event"] == event and index < row["part"] + row["sending"]:
+                    # Отправленную часть или часть с потерянной квитанцией не дублируем.
+                    continue
+                if index:
+                    await asyncio.sleep(1)
+                self.db.execute("UPDATE watches SET sending=1,message_id=NULL WHERE id=?", (key,))
+                try:
+                    route = self.reply_route(row)
+                    sent = await self.telegram("sendMessage", route, {"text": page, "parse_mode": "MarkdownV2"})
+                    require(sent["chat"]["id"] == self.owner and sent.get("message_thread_id", 0) == route["botTopic"])
+                    require(number(sent["message_id"]))
+                except urllib.error.HTTPError as error:
+                    if error.code == 429 or error.code >= 500:
+                        self.db.execute("UPDATE watches SET sending=0 WHERE id=?", (key,))
+                    raise
+                except urllib.error.URLError as error:
+                    if isinstance(error.reason, (socket.gaierror, ConnectionRefusedError)):
+                        self.db.execute("UPDATE watches SET sending=0 WHERE id=?", (key,))
+                    raise
+                self.db.execute("UPDATE watches SET part=?,sending=0,message_id=? WHERE id=?",
+                                (index + 1, sent["message_id"], key))
+            if kind == "question":
+                self.db.execute("UPDATE watches SET waiting=?,event=NULL,part=0,sending=0 WHERE id=?", (seq, key))
+            else:
+                self.finish(row)
+
+    async def follow(self, row):
+        if row["channel"] not in self.routes:
+            raise PermissionError()
+        route = self.reply_route(row)
+        if route.get("write") is not True or (row["target"] == "work" and route.get("work") is not True):
+            raise PermissionError()
+        if row["project_topic"] is not None and sha(f"{self.bot}:{self.owner}:{row['project_topic']}") in self.routes:
+            # После смены конфигурации нельзя обходить новую политику темы через общий канал.
+            raise PermissionError()
+        status = await self.probe(row, "threads.status")
+        require(status["thread"] == row["thread"])
+        state = status["status"]
+        if status["needsOwner"] and row["waiting"] is not None and state != "error":
+            return
+        if not status["needsOwner"] and state != "error" and (state != "idle" or status["queued"]):
+            if row["waiting"] is not None:
+                self.db.execute("UPDATE watches SET waiting=NULL WHERE id=?", (row["id"],))
+            return
+        turn = await self.turn(row)
+        if turn is None and not (state == "error" and row["created"]):
+            return
+        answer, newer = turn or (None, False)
+        if newer and (not answer or answer["seq"] == row["waiting"]):
+            self.finish(row)
+        elif not newer and state == "error":
+            await self.publish(row, "error", "Выполнение прервано с ошибкой. Подробности доступны в BB.")
+        elif not newer and status["needsOwner"]:
+            seq = answer["seq"] if answer else 0
+            text = answer["text"] if answer and answer["text"].rstrip().endswith("?") else (
+                "Агент ждёт уточнения или подтверждения. Откройте тред в BB и ответьте.")
+            await self.publish(row, "question", text, seq)
+        elif answer and answer["seq"] != row["waiting"]:
+            await self.publish(row, "answer", answer["text"], answer["seq"])
+
+    async def watch(self, target):
+        while True:
+            row = self.db.execute("""
+                SELECT w.*,o.channel,o.target,o.project_topic FROM watches w JOIN outgoing o USING(id)
+                WHERE o.target=? AND w.due<=? ORDER BY w.due LIMIT 1""", (target, time.time())).fetchone()
+            if not row:
+                await asyncio.sleep(1)
+                continue
+            delay = 12
+            try:
+                await self.follow(row)
+            except Exception as error:
+                logging.warning("iva-bb watch %s %s %s", target, row["id"][:12], type(error).__name__)
+                if (isinstance(error, PermissionError)
+                        or isinstance(error, urllib.error.HTTPError) and error.code == 403):
+                    self.finish(row)
+                delay = 30
+            self.db.execute("UPDATE watches SET due=? WHERE id=? AND due IS NOT NULL",
+                            (time.time() + delay, row["id"]))
 
     async def history(self, route, cmd):
         from telethon.tl.functions.messages import GetForumTopicsRequest, GetRepliesRequest
@@ -522,8 +666,10 @@ class Adapter:
         now = time.time()
         self.db.execute("UPDATE outgoing SET phase='expired',body=NULL WHERE expires<=? AND phase IN ('submit','submit_once','check','ack')", (now,))
         self.db.execute("UPDATE incoming SET receipt=NULL WHERE expires<=? AND receipt IS NOT NULL", (now,))
-        for table in ("incoming", "outgoing"):
-            self.db.execute("DELETE FROM "+table+" WHERE expires<?", (now - 30*86400,))
+        self.db.execute("DELETE FROM incoming WHERE expires<?", (now - 30*86400,))
+        self.db.execute("DELETE FROM outgoing WHERE expires<? AND id NOT IN (SELECT id FROM watches WHERE due IS NOT NULL)",
+                        (now - 30*86400,))
+        self.db.execute("DELETE FROM watches WHERE due IS NULL AND id NOT IN (SELECT id FROM outgoing)")
         self.db.execute("DELETE FROM sessions WHERE updated<?", (now - 30*86400,))
         self.db.execute("DELETE FROM bindings WHERE verified=0 AND deadline<=?", (now,))
 
@@ -598,6 +744,7 @@ async def bridge(root: Path, get_client):
         async with server:
             tasks = [asyncio.create_task(adapter.reverse())]
             tasks += [asyncio.create_task(adapter.forward(name)) for name in ("personal", "work")]
+            tasks += [asyncio.create_task(adapter.watch(name)) for name in ("personal", "work")]
             try:
                 yield
             finally:
