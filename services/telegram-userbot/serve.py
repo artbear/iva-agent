@@ -280,6 +280,12 @@ def main() -> None:
     async def amain() -> None:
         from tool_contracts import install_tool_contracts
 
+        # Both tools call ExportChatInviteRequest despite readOnlyHint=True.
+        if runtime._get_exposed_tools_mode() == "read-only":
+            for tool in await mcp.list_tools():
+                if tool.name in {"export_chat_invite", "get_invite_link"}:
+                    mcp.remove_tool(tool.name)
+
         repaired = await install_tool_contracts(mcp, vars(telegram_mcp.tools), get_client)
         print(
             f"telegram-userbot: nullable signatures repaired for {len(repaired['nullable'])} tools",
@@ -313,7 +319,10 @@ def main() -> None:
 
         print(f"telegram-userbot: listening on http://{host}:{port}/mcp", file=sys.stderr)
         config = uvicorn.Config(app, host=host, port=port, log_level="warning", lifespan="on")
-        await uvicorn.Server(config).serve()
+
+        from iva_bb import bridge
+        async with bridge(_data_dir() / "iva-bb", get_client):
+            await uvicorn.Server(config).serve()
 
     import nest_asyncio
 

@@ -497,6 +497,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
     turnId: string,
   ): void => {
     sessions.emitEvent(record.id, event);
+    if (record.channelKind === "http:iva-bb") return;
     const channelName = record.channelKind.startsWith("channel:")
       ? record.channelKind.slice("channel:".length)
       : "";
@@ -1311,8 +1312,9 @@ export async function startIvaServer(options: StartServerOptions = {}) {
       await deliveries.get(record.id);
 
       // Resolve dynamic skills on turn.started
-      const skills = new Map(app.staticSkills);
-      for (const dyn of app.dynamicSkills) {
+      const restricted = record.channelKind === "http:iva-bb";
+      const skills = new Map(restricted ? [] : app.staticSkills);
+      for (const dyn of restricted ? [] : app.dynamicSkills) {
         const fn = dyn.events["turn.started"];
         if (!fn) continue;
         const added = await Promise.resolve(fn(startEvent, hookCtx)).catch(() => null);
@@ -1326,7 +1328,7 @@ export async function startIvaServer(options: StartServerOptions = {}) {
 
       // Resolve dynamic instructions on turn.started
       const { systemParts: instructionParts, userMessages: instructionUserMessages } =
-        await resolveTurnInstructions(app, startEvent, hookCtx);
+        restricted ? { systemParts: ["Ты Ива. Ответь на вопрос по тексту этой сессии. Нет доступа к памяти, чатам и действиям."], userMessages: [] } : await resolveTurnInstructions(app, startEvent, hookCtx);
       if (!continuation && instructionUserMessages.length > 0) {
         record.messages.splice(msgInsertIndex, 0, ...instructionUserMessages);
         sessions.save(record);
@@ -2265,7 +2267,8 @@ export async function startIvaServer(options: StartServerOptions = {}) {
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const base = brokerUrl();
     const url = new URL(req.url ?? "/", base);
-    const pathname = url.pathname;
+    const bridge = url.pathname === "/iva/bb/v1/session" || url.pathname.startsWith("/iva/bb/v1/session/");
+    const pathname = bridge ? url.pathname.replace("/iva/bb/v1/", "/eve/v1/") : url.pathname;
     const method = (req.method ?? "GET").toUpperCase();
 
     if (method === "GET" && (pathname === "/" || pathname === "/eve/v1/health")) {
@@ -2336,10 +2339,22 @@ export async function startIvaServer(options: StartServerOptions = {}) {
         return;
       }
       const sessionAuth: SessionAuthContext = { initiator: authResult, current: authResult };
+      const key = pathname.split("/")[4];
+      const existing = key && sessions.get(decodeURIComponent(key));
+      const forbidden = bridge
+        ? authResult.authenticator !== "iva-bearer" || process.env.MODEL_PROVIDER !== "codex" ||
+          !(pathname === "/eve/v1/session" && method === "POST" ||
+            /^\/eve\/v1\/session\/iva_[0-9a-f]{32}\/(send|stream|snapshot)$/u.test(pathname) &&
+            existing && existing.channelKind === "http:iva-bb")
+        : existing && existing.channelKind === "http:iva-bb";
+      if (forbidden) {
+        await sendWebResponse(res, new Response("denied", { status: 403 }));
+        return;
+      }
 
       if (method === "POST" && pathname === "/eve/v1/session") {
         const body = (await webReq.json().catch(() => ({}))) as { message?: string };
-        const rec = sessions.create({ channelKind: "http", auth: sessionAuth });
+        const rec = sessions.create({ channelKind: bridge ? "http:iva-bb" : "http", auth: sessionAuth });
         const fromEventIndex = (rec.eventOffset ?? 0) + rec.events.length;
         const pendingTurnId = enqueueSessionTurn(rec, body.message ?? "", { auth: sessionAuth });
         await sendWebResponse(

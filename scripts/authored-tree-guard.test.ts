@@ -146,6 +146,7 @@ test("the authored tree has only its explicit shared-package edges", () => {
     escapes(),
     [
       "agent/agent.ts -> ../packages/context-window/index.ts",
+      "agent/channels/telegram.ts -> ../../packages/notification-chat/index.ts",
       "agent/channels/telegram.ts -> ../../packages/telegram-bots/index.ts",
       "agent/hooks/trace.ts -> ../../packages/guards/index.ts",
       "agent/hooks/trace.ts -> ../../packages/secret-redaction/index.ts",

@@ -420,7 +420,7 @@ export class ToolBroker {
       todos,
       executedToolCalls: 0,
     };
-    this.grants.set(token, grant);
+    if (grant.channelKind !== "http:iva-bb") this.grants.set(token, grant);
     return grant;
   }
 
@@ -689,6 +689,7 @@ export class ToolBroker {
     callId: string = randomUUID(),
     options: { readonly skipSpill?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<{ readonly output: unknown; readonly isError: boolean }> {
+    if (grant.channelKind === "http:iva-bb") return { output: { error: "denied" }, isError: true };
     if (grant.abortController.signal.aborted || options.signal?.aborted) {
       return { output: { error: "Turn was cancelled" }, isError: true };
     }
