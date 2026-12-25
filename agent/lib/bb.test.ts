@@ -72,7 +72,8 @@ void test("BB forwards the owner's topic once and rejects a different sender", a
   assert.equal(mixed?.bb_sources, "9=data,10=direct");
   assert.equal(source([direct, forward])?.bb_message_id, "10");
   assert.ok(mixed);
-  const call = async (user: string, attrs = mixed) => {
+  let turn = 0;
+  const call = async (user: string, attrs = mixed, request: any = input, turnId?: string) => {
     const identity = {
       authenticator: "telegram-webhook",
       principalType: "user",
@@ -94,11 +95,11 @@ void test("BB forwards the owner's topic once and rejects a different sender", a
       }),
       null,
     );
-    return bb.execute(input, {
+    return bb.execute(request, {
       abortSignal: new AbortController().signal,
       session: {
         id: "bb-session",
-        turn: { id: "bb-turn" },
+        turn: { id: turnId ?? `bb-turn-${turn++}` },
         auth: { initiator: identity, current: identity },
       },
     });
@@ -148,6 +149,7 @@ void test("BB forwards the owner's topic once and rejects a different sender", a
     { project: "other" },
     { text: "подмена" },
     { target: "work" },
+    { title: "Проверка" },
   ])
     assert.notEqual(
       bbConfirmation("7", "42", "11", { ...write, ...change }),
@@ -157,10 +159,35 @@ void test("BB forwards the owner's topic once and rejects a different sender", a
     call("42", { ...mixed, bb_command: phrase }),
     /локально.*Подтверждаю ББ/,
   );
-  assert.match(await call("42"), /P-0123456789ab/);
-  await assert.rejects(call("42"), /вызов BB заблокирован/);
+  const writeAttrs = { ...mixed, bb_command: phrase };
+  await assert.rejects(call("42", writeAttrs, { ...write, title: "Проверка" }), /локально.*Подтверждаю ББ/);
+  assert.match(await call("42", writeAttrs, write), /P-0123456789ab/);
+  const titled = { ...write, title: "Проверка" };
+  const titledPhrase = bbConfirmation("7", "42", "11", titled);
+  assert.notEqual(titledPhrase, phrase);
+  assert.equal(source([{ ...direct, text: "Пожалуйста, создай задачу по проверке" }]), undefined);
+  await assert.rejects(call("42", { ...mixed, bb_command: "" }, titled), /локально.*Подтверждаю ББ/);
+  assert.equal(source([{ ...direct, text: titledPhrase }])?.bb_command, titledPhrase);
+  assert.match(await call("42", { ...mixed, bb_command: titledPhrase }, titled), /P-0123456789ab/);
+  assert.match(await call("42", mixed, input, "same-turn"), /P-0123456789ab/);
+  await assert.rejects(call("42", mixed, input, "same-turn"), /вызов BB заблокирован/);
   assert.deepEqual(
     requests.map((line) => JSON.parse(line) as unknown),
-    [{ bot: "7", owner: "42", topic: "11", message: "10", input }],
+    [
+      { bot: "7", owner: "42", topic: "11", message: "10", input: write },
+      { bot: "7", owner: "42", topic: "11", message: "10", input: titled },
+      { bot: "7", owner: "42", topic: "11", message: "10", input },
+    ],
   );
+});
+
+void test("BB title schema validates trimmed UTF-16 and rejects CR/LF", () => {
+  const schema = bb.inputSchema as import("zod").ZodType;
+  const base = { target: "personal", op: "threads.create", text: "задача" };
+  assert.equal(schema.safeParse(base).success, true);
+  assert.equal(schema.safeParse({ ...base, title: "  " + "😀".repeat(40) + "  " }).success, true);
+  for (const title of ["", "   ", "x\n", "\rx", "x".repeat(81), "😀".repeat(41)]) {
+    assert.equal(schema.safeParse({ ...base, title }).success, false, JSON.stringify(title));
+  }
+  assert.equal(schema.safeParse({ ...base, unknown: true }).success, false);
 });

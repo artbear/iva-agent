@@ -139,6 +139,7 @@ type Request = {
   target: string;
   op: string;
   project?: string;
+  title?: string;
   thread?: string;
   text?: string;
   artifact?: string;

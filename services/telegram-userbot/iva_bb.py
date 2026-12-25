@@ -62,12 +62,16 @@ def validate(command):
     op = command["op"]
     needed = {"op", *fields[op]}
     extra = {"threads.read": {"limit", "before"}, "projects.list": {"offset"},
-             "threads.list": {"project", "offset"}, "threads.create": {"project"}}.get(op, set())
+             "threads.list": {"project", "offset"}, "threads.create": {"project", "title"}}.get(op, set())
     require(needed <= command.keys() <= needed | extra)
     if "project" in command:
         value = command["project"]
         require(isinstance(value, str) and value.strip() not in ("", "*")
                 and len(value.strip().encode("utf-16-le")) <= 512)
+    if "title" in command:
+        value = command["title"]
+        require(isinstance(value, str) and "\r" not in value and "\n" not in value
+                and 0 < len(value.strip("\u0009\u000b\u000c\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff").encode("utf-16-le", "surrogatepass")) <= 160)
     if "offset" in command:
         require(type(command["offset"]) is int and 0 <= command["offset"] < 2**53)
     if "thread" in needed:
@@ -224,7 +228,7 @@ class Adapter:
         require(re.fullmatch("0|[1-9][0-9]{0,15}", packet["topic"]))
         require(re.fullmatch("[1-9][0-9]{0,15}", packet["message"]))
         source = sha(f"{self.bot}:{self.owner}:{packet['topic']}")
-        cmd = ({"target": "personal", "op": "threads.create", "project": "iva", "text": UPDATE_TASK}
+        cmd = ({"target": "personal", "op": "threads.create", "project": "iva", "text": UPDATE_TASK, "title": "Обновление форка"}
                if update else packet["input"].copy())
         target = cmd.pop("target")
         # Все темы владельца используют права базового канала, если нет явной настройки.
