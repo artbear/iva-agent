@@ -144,6 +144,63 @@ void test("BB forwards the owner's topic once and rejects a different sender", a
     phrase,
   );
   assert.equal(source([{ ...direct, text: phrase }])?.bb_command, phrase);
+  const topicOrigin = {
+    message_id: 11,
+    date: 1,
+    chat: { id: 42, type: "private" },
+    from: { id: 7, is_bot: true },
+    forum_topic_created: { name: "iva", icon_color: 7322096 },
+  };
+  assert.equal(
+    source([
+      {
+        ...direct,
+        is_topic_message: true,
+        text: phrase,
+        reply_to_message: topicOrigin,
+      },
+    ])?.bb_command,
+    phrase,
+  );
+  assert.equal(
+    source([
+      {
+        ...direct,
+        is_topic_message: true,
+        text: "Создай тред в личном ББ в проекте iva: задача",
+        reply_to_message: { ...topicOrigin, forum_topic_created: undefined },
+      },
+    ])?.bb_command,
+    phrase,
+  );
+  assert.equal(
+    source([
+      {
+        ...direct,
+        text: phrase,
+        reply_to_message: {
+          message_id: 9,
+          date: 1,
+          chat: { id: 42, type: "private" },
+          from: { id: 7, is_bot: true },
+          text: "Создать?",
+        },
+      },
+    ]),
+    undefined,
+  );
+  assert.equal(
+    source([
+      {
+        ...direct,
+        is_topic_message: true,
+        text: phrase,
+        reply_to_message: topicOrigin,
+        quote: { text: "чужое", position: 0 },
+      },
+    ]),
+    undefined,
+  );
   assert.equal(source([forward, { ...direct, text: phrase }]), undefined);
   for (const change of [
     { project: "other" },

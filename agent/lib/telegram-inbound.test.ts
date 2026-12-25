@@ -2194,3 +2194,47 @@ await test("BB binds a mixed turn to the separate owner message only", async () 
     assert.equal((await run(parts))?.auth?.attributes.bb_command, undefined);
   }
 });
+
+await test("BB accepts a topic message whose reply is the topic origin", async () => {
+  const { effects } = harness();
+  const topicDirect = {
+    chat: { id: 42, type: "private" },
+    from: { id: 42, is_bot: false },
+    message_id: 40,
+    message_thread_id: 11,
+    is_topic_message: true,
+    text: "Покажи проекты личного ББ",
+    reply_to_message: {
+      message_id: 11,
+      date: 1,
+      chat: { id: 42, type: "private" },
+      from: { id: 1, is_bot: true },
+      forum_topic_created: { name: "iva", icon_color: 7322096 },
+    },
+  };
+  const accepted = await inbound.runTelegramInbound(
+    message(topicDirect, { messageThreadId: 11 }),
+    effects,
+  );
+  assert.match(
+    accepted?.auth?.attributes.bb_command ?? "",
+    /^Подтверждаю ББ personal projects\.list /u,
+  );
+  const quoted = await inbound.runTelegramInbound(
+    message(
+      {
+        ...topicDirect,
+        reply_to_message: {
+          message_id: 39,
+          date: 1,
+          chat: { id: 42, type: "private" },
+          from: { id: 1, is_bot: true },
+          text: "Создать?",
+        },
+      },
+      { messageThreadId: 11 },
+    ),
+    effects,
+  );
+  assert.equal(quoted?.auth?.attributes.bb_command, undefined);
+});

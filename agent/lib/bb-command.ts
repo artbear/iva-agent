@@ -25,6 +25,36 @@ const plain = new Set([
   TELEGRAM_QUEUE_RECEIPT_FIELD,
 ]);
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Forum topics, including private bot topics, attach reply_to_message to the
+// topic-created service message even when the owner did not tap Reply. That
+// field is routing metadata, not a quote. An explicit reply to another message
+// still fails closed.
+function topicOriginReply(part: TelegramRawMessage): boolean {
+  if (part.quote !== undefined || part.external_reply !== undefined) return false;
+  const thread = part.message_thread_id;
+  const reply = part.reply_to_message;
+  if (
+    typeof thread !== "number" ||
+    !Number.isSafeInteger(thread) ||
+    thread <= 0 ||
+    !isRecord(reply)
+  )
+    return false;
+  return isRecord(reply.forum_topic_created) || reply.message_id === thread;
+}
+
+function nativeTextKeys(part: TelegramRawMessage): boolean {
+  return Object.keys(part).every(
+    (key) =>
+      plain.has(key) ||
+      (key === "reply_to_message" && topicOriginReply(part)),
+  );
+}
+
 export function bbSource(
   message: TelegramInboundMessage,
   parts: TelegramRawMessage[],
@@ -90,7 +120,7 @@ export function bbSource(
     if (
       typeof text !== "string" ||
       !text.trim() ||
-      Object.keys(part).some((key) => !plain.has(key)) ||
+      !nativeTextKeys(part) ||
       (part.entities !== undefined &&
         (!Array.isArray(part.entities) ||
           part.entities.some(
