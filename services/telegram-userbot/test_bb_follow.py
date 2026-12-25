@@ -92,22 +92,18 @@ class FollowTest(unittest.IsolatedAsyncioTestCase):
         for row in self.rows():
             await self.adapter.follow(row)
 
-    async def test_create_title_validation_and_delivery(self):
+    async def test_create_rejects_title_and_delivers_without_it(self):
         base = dict(bot="10", owner="20", topic="77")
-        iva_bb.validate(dict(op="threads.create", text="x", title="\ud800" * 80))
+        cmd = dict(target="personal", op="threads.create", project="test", text="Задание")
+        self.adapter.submit(dict(base, message="200", input=cmd))
+        row = self.db.execute("SELECT * FROM outgoing ORDER BY rowid DESC").fetchone()
+        await self.adapter.deliver(row)
+        self.assertEqual(self.calls[-1]["request"]["command"], {k:v for k,v in cmd.items() if k != "target"})
+        self.assertNotIn("title", self.calls[-1]["request"]["command"])
         with self.assertRaises(ValueError):
-            iva_bb.validate(dict(op="threads.create", text="x", title="\ud800" * 81))
-        for i, title in enumerate([None, "  Проверка 😀  "]):
-            cmd = dict(target="personal", op="threads.create", project="test", text="Задание")
-            if title is not None:
-                cmd["title"] = title
-            self.adapter.submit(dict(base, message=str(200+i), input=cmd))
-            row = self.db.execute("SELECT * FROM outgoing ORDER BY rowid DESC").fetchone()
-            await self.adapter.deliver(row)
-            self.assertEqual(self.calls[-1]["request"]["command"], {k:v for k,v in cmd.items() if k != "target"})
-        for title in ["", "   ", "x\n", "\rx", "x"*81, "😀"*41]:
-            with self.subTest(title=title), self.assertRaises(ValueError):
-                self.adapter.submit(dict(base, message="300", input=dict(target="personal", op="threads.create", text="x", title=title)))
+            iva_bb.validate(dict(op="threads.create", text="x", title="Проверка"))
+        with self.assertRaises(ValueError):
+            self.adapter.submit(dict(base, message="300", input=dict(target="personal", op="threads.create", text="x", title="Проверка")))
         with self.assertRaises(ValueError):
             self.adapter.submit(dict(base, message="300", input=dict(target="personal", op="threads.create", text="x", unknown=True)))
 

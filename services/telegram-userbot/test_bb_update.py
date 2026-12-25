@@ -50,7 +50,7 @@ class UpdateButton(unittest.IsolatedAsyncioTestCase):
         request = self.adapter.api.call_args.args[1]
         self.assertEqual(request["target"], "personal")
         self.assertEqual(request["request"]["command"],
-                         dict(op="threads.create", project="iva", text=UPDATE_TASK, title="Обновление форка"))
+                         dict(op="threads.create", project="iva", text=UPDATE_TASK))
         for word in ("git merge", "artbear/iva-agent", "smixs/iva-agent", "без force", ".iva-dev"):
             self.assertIn(word, UPDATE_TASK)
         args = self.adapter.telegram.call_args.args
