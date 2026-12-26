@@ -1,3 +1,3 @@
 <!-- reaction-control:start -->
-В плановом tg-half перед построением ids выполни `python3 -B data/custom/agent/skills/reaction-control/scheduler.py queue`. При active:true загрузи навык reaction-control, используй уже полученную очередь и до финала выполни observe даже при пустом или неполном обходе. Это локальная тень. Не меняй ради неё задачи, отметки прочтения, обычный результат и отправки. При ошибке тени сохрани штатный ход tg-half.
+Перед построением ids один раз выполни `python3 -B data/custom/agent/skills/reaction-control/scheduler.py queue`. При active:true загрузи reaction-control, используй эту очередь, после сверки task-proof перед финалом обязательно выполни observe с end и checked даже при пустом или неполном обходе. Тень локальная. Сохрани штатный ход, задачи и отправки без изменений даже при её ошибке.
 <!-- reaction-control:end -->

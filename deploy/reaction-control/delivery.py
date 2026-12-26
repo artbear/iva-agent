@@ -1,7 +1,7 @@
 """Shadow journal only. One logical envelope per priority and minute."""
 import json
 
-from policy import CLOSED, daylight, local, next_slot, reasons, waiting
+from policy import daylight, local, next_slot, reasons, waiting
 
 
 def tick(db, now):
@@ -41,24 +41,34 @@ def tick(db, now):
         )
 
 
-def reconcile(db, row, at):
+def verify(db, now):
+    """Release a tentative calculation only after every linked chat caught up."""
+    db.execute("""UPDATE delivery AS d SET verified_at=?
+                  WHERE superseded=0 AND verified_at IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM source s WHERE s.incident_id=d.incident_id
+                                    AND coalesce(s.checked_through,0)<d.calculated_at)""", (now,))
+
+
+def reconcile(db, row, at, *, answered=False, completed=True):
     """Retroactively invalidate tentative ticks between get_history snapshots."""
-    if waiting(row):
+    execution = {"execution", "advance", "due", "overdue"}
+    invalid = set(execution) if completed else set()
+    if answered and not waiting(row):
+        invalid.add("reaction")
+    if not invalid:
         return
     changed = False
     for item in db.execute("""SELECT batch,reasons FROM delivery
                             WHERE incident_id=? AND calculated_at>=? AND superseded=0""",
                            (row["id"], at)).fetchall():
         labels = json.loads(item["reasons"])
-        if row["execution_status"] not in CLOSED:
-            if "reaction" not in labels:
-                continue
-            # A late answer cancels only the response reminder in a combined digest.
-            if "brief" in labels and set(labels) & {"execution", "advance", "due", "overdue"}:
-                labels.remove("reaction")
-                db.execute("UPDATE delivery SET reasons=? WHERE incident_id=? AND batch=?",
-                           (json.dumps(labels), row["id"], item["batch"]))
-                continue
+        if not invalid.intersection(labels):
+            continue
+        remaining = [label for label in labels if label not in invalid]
+        if (execution | {"reaction"}).intersection(remaining):
+            db.execute("UPDATE delivery SET reasons=? WHERE incident_id=? AND batch=?",
+                       (json.dumps(remaining), row["id"], item["batch"]))
+            continue
         db.execute("UPDATE delivery SET superseded=1 WHERE incident_id=? AND batch=?",
                    (row["id"], item["batch"]))
         changed = True

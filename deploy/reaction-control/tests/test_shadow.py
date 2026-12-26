@@ -29,7 +29,7 @@ def question(mid=1, priority="P1", **extra):
 
 
 def packet(now, priority="P1", **extra):
-    return dict(through=local(now).isoformat(), chats=[dict(chat_id=-10, results=[
+    return dict(through=local(now).isoformat(), complete=True, checked=[-10], chats=[dict(chat_id=-10, results=[
         message(1, now - 600, False, text="PRIVATE", topic_id=7)])],
         questions=[question(priority=priority, **extra)], events=[])
 
@@ -403,9 +403,34 @@ class Shadow(unittest.TestCase):
 
     def test_skill_example(self):
         example = (ROOT / "SKILL.md").read_text().split("```json\n")[1].split("```")[0]
-        self.send(json.loads(example))
+        self.send(json.loads(example), self.t)
         self.assertEqual(self.row()["reaction_status"], "ACKNOWLEDGED")
         self.assertEqual(self.row()["next_notification"], at("14:15"))
+
+    def test_compare_matches_complete_turns_by_model_and_time(self):
+        trace = self.db.parent / "trace"
+        trace.mkdir()
+        usage = []
+        for i, (day, hm, model, total) in enumerate([
+                (22, "12:15", "a", 100), (22, "12:45", "b", 200),
+                (23, "12:16", "a", 105), (24, "12:16", "a", 115),
+                (24, "12:45", "a", 500), (23, "13:15", "a", 400),
+                (23, "12:15", "a", 600)]):
+            ts = local(at(hm, day)).isoformat()
+            usage.append(dict(sessionId="s",turnId=i,ts=ts,source="reminder",model=model,total=total))
+            with (trace / f"2026-12-{day}.jsonl").open("a") as f:
+                for name in ["actions.requested", "turn.completed"]:
+                    if i == 6 and name == "turn.completed":
+                        continue
+                    print(json.dumps(dict(name=name,session="s",turn=i,source="http",data=["r-test"])),file=f)
+        self.db.with_name("usage.jsonl").write_text("\n".join(map(json.dumps, usage)))
+        args = ["r-test", local(at("10:00",22)).isoformat()]
+        stats = report(self.db, compare=args)["tg_half_token_delta"]
+        self.assertEqual((stats["shadow_turns"],stats["matched_shadow_turns"]), (4,2))
+        self.assertEqual(stats["change_percent"], 10)
+        self.assertEqual(stats["shadow_total"], 1120)
+        args[1] = local(at("14:00",22)).isoformat()
+        self.assertIsNone(report(self.db, compare=args)["tg_half_token_delta"]["change_percent"])
 
     def test_task_created_after_promise_preserves_deadline_and_single_control(self):
         p = packet(self.t)
@@ -506,3 +531,159 @@ class Shadow(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertNotIn(b"PRIVATE", self.db.read_bytes())
         self.assertEqual(sum(r["kind"] == "task-proof" for r in self.rows("evidence")), 1)
+
+    def test_execution_proof_newer_than_answer_28_and_33(self):
+        for separate in [False, True]:
+            with self.subTest(separate=separate), tempfile.TemporaryDirectory() as tmp:
+                db = Path(tmp) / 'reaction-control.sqlite3'
+                start(db, at("00:00"), 2)
+                task = dict(id=11, due=None, done=False, createdAt="2026-12-22T00:00:00Z")
+                db.with_name("tasks.json").write_text(json.dumps([task]))
+                p = packet(self.t, task_id=11)
+                process(db, "observe", self.t, p)
+                process(db, "tick", self.t+7200)
+                task["done"] = True
+                db.with_name("tasks.json").write_text(json.dumps([task]))
+                with sqlite3.connect(db.with_name("task-proof.sqlite3")) as proof:
+                    proof.execute("CREATE TABLE events(id,k,ref,t,proof)")
+                    for kind, delta in [('plan',1000),('done',1100)]:
+                        proof.execute("INSERT INTO events VALUES(11,?,'',?,'proof')",
+                                      (kind,local(self.t+delta).isoformat()))
+                if separate:
+                    add_event(p, "answer", self.t+900)
+                add_event(p, "proof", self.t+900, mid=3, full_result=True, answers_question=True)
+                p["through"] = local(self.t+7300).isoformat()
+                for _ in range(2):
+                    process(db,"observe",self.t+7300,p)
+                process(db,"tick",at("18:30"))
+                with transaction(db) as conn:
+                    row = conn.execute('select * from incident').fetchone()
+                    self.assertEqual((row['execution_status'],row['execution_at']), ("DONE",self.t+1100))
+                    self.assertEqual((row['reaction_status'],row['reaction_at']), ("ANSWERED",self.t+900))
+                    self.assertIsNone(row["next_notification"])
+                    self.assertEqual(row["notification_count"], 1)
+                self.assertEqual(report(db)["late_candidates"], [1])
+
+    def test_stale_proof_without_answer_does_not_close_reaction(self):
+        p = packet(self.t)
+        self.send(p)
+        add_event(p, "partial", self.t+100)
+        self.send(p)
+        add_event(p, "proof", self.t+30, mid=3, full_result=True)
+        p["through"] = local(self.t+150).isoformat()
+        self.send(p,self.t+150)
+        self.assertEqual(self.row()["execution_status"], "IN_PROGRESS")
+        self.assertEqual(self.row()["reaction_status"], "ACKNOWLEDGED")
+
+    def test_verified_per_chat_in_partial_run_and_no_implicit_global_coverage(self):
+        process(self.db, "queue", self.t-5)
+        p = packet(self.t)
+        del p["complete"]
+        p["through"] = self.t * 1000 + 100
+        p["chats"].append(dict(chat_id=20, results=[message(2,self.t-600,False)]))
+        p["questions"].append({**question(2),"chat_id":20})
+        p.update(checked=[-10],reason="scope")
+        self.send(p,self.t+5)
+        state = report(self.db)
+        self.assertEqual((state['scans'][0]['checked'],state['scans'][0]['tracked']), (1,2))
+        self.assertIsNone(state["window"]["through"])
+        self.assertEqual(state["pending_checks"],2)
+        q = process(self.db, "queue", self.t+1800)
+        self.assertEqual({i["chat"]:i["since"] for i in q["items"]},
+                         {-10:self.t-60,20:self.t-601})
+        follow = dict(through=(self.t+1801)*1000,checked=[20],reason="flood",
+                      questions=[], events=[], chats=[])
+        self.send(follow, self.t+1810)
+        self.assertEqual(report(self.db)["pending_checks"],1)
+        self.send(p,self.t+1820)
+        self.assertEqual(self.rows("source")[1]["checked_through"], self.t+1801)
+        self.assertEqual(report(self.db)["scans"][1]["reason"],"flood")
+
+    def test_pending_repeat_until_every_linked_chat_verified(self):
+        self.send(packet(self.t))
+        p = packet(self.t,same_as=1)
+        p["chats"][0]["chat_id"] = p["questions"][0]["chat_id"] = 20
+        self.send(p)
+        self.tick(at("14:15"))
+        p=dict(through=local(at("14:20")).isoformat(),chats=[],questions=[],events=[],checked=[-10])
+        self.send(p)
+        self.assertEqual(report(self.db)["pending_checks"],1)
+        p.update(checked=[20])
+        self.send(p)
+        self.assertEqual(report(self.db)["pending_checks"],0)
+        self.assertEqual(report(self.db)["verified_batches"],2)
+
+    def test_partial_batch_needs_closed_chat_check_even_after_answer(self):
+        p = packet(self.t)
+        p["chats"].append(dict(chat_id=20, results=[message(2,self.t-600,False)]))
+        p["questions"].append({**question(2),"chat_id":20})
+        p.update(complete=False, checked=[20])
+        self.send(p)
+        add_event(p,"answer",self.t+60)
+        self.send(p)
+        self.assertEqual(report(self.db)["verified_batches"],0)
+        self.assertIn(-10, [r["chat"] for r in process(self.db,"queue",self.t+90)["items"]])
+        p["checked"] = [-10]
+        self.send(p, self.t+95)
+        self.assertEqual(report(self.db)["verified_batches"],1)
+        self.assertEqual([r["chat"] for r in process(self.db,"queue",self.t+100)["items"]], [20])
+
+    def test_late_execution_proof_keeps_unanswered_digest(self):
+        p = packet(self.t)
+        p["questions"][0]["type"] = "request"
+        self.send(p)
+        self.tick(at("14:15"),at("16:15"),at("18:30"))
+        add_event(p,"proof",at("18:25"),full_result=True)
+        p["through"] = local(at("18:45")).isoformat()
+        self.send(p)
+        self.assertEqual(self.row()["reaction_status"], "WAITING")
+        self.assertEqual(self.row()["execution_status"], "DONE")
+        self.assertEqual(report(self.db)["deliveries"][-1]["reasons"],["reaction","brief"])
+
+    def test_missing_import_recovery_and_failed_check_rollback(self):
+        process(self.db,"queue",self.t)
+        p=packet(self.t)
+        p.update(complete=False,checked=[-10])
+        self.send(p)
+        process(self.db,"queue",self.t+1800)
+        p.update(through=(self.t+1850)*1000,checked=["PRIVATE"])
+        with self.assertRaises(ValueError):
+            self.send(p,self.t+1855)
+        q=process(self.db,"queue",self.t+3600)
+        self.assertEqual(q["retry_since"],self.t)
+        self.assertEqual(report(self.db)["missing_imports"],[self.t+1800,self.t+3600])
+        p.update(through=(self.t+3610)*1000,checked=[-10])
+        self.send(p,self.t+3615)
+        q=process(self.db,"queue",self.t+5400)
+        self.assertNotIn("retry_since",q)
+        self.assertEqual(q["items"][0]["since"],self.t+3550)
+
+    def test_unproven_done_review_and_reopened_execution(self):
+        task = dict(id=11,due=None,done=False,createdAt="2026-12-22T00:00:00Z")
+        self.tasks.write_text(json.dumps([task]))
+        self.send(packet(self.t,task_id=11))
+        self.tasks.write_text(json.dumps([{**task,"done":True}]))
+        q = process(self.db,"queue",self.t+600)
+        self.assertEqual(q["items"][0]["reaction_status"], "WAITING")
+        self.assertEqual(report(self.db)["task_review"],[1])
+        self.tick(at("14:15"))
+        self.assertEqual(report(self.db)["deliveries"][-1]["reasons"],["reaction"])
+        p=packet(self.t,task_id=11)
+        add_event(p,"answer",at("14:20"))
+        self.send(p)
+        self.assertIsNone(self.row()["next_notification"])
+        self.assertEqual(self.row()["execution_status"],"OPEN")
+        self.tasks.write_text(json.dumps([task]))
+        process(self.db,"queue",at("14:30"))
+        self.assertEqual(self.row()["next_notification"],at("18:30"))
+        self.assertEqual(report(self.db)["task_review"],[])
+
+    def test_unproven_done_p0_keeps_control(self):
+        task = dict(id=11,due=None,done=False,createdAt="2026-12-22T00:00:00Z")
+        self.tasks.write_text(json.dumps([task]))
+        p=packet(self.t,"P0",task_id=11)
+        add_event(p,"accepted",self.t+1)
+        self.send(p)
+        self.tasks.write_text(json.dumps([{**task,"done":True}]))
+        process(self.db,"queue",self.t+600)
+        self.assertEqual(self.row()["next_notification"],self.t+3601)

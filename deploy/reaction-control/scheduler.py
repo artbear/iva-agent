@@ -16,7 +16,9 @@ def main():
     sub.add_parser("start").add_argument("--days", type=int, choices=[2, 3], required=True)
     for name in ("queue", "observe", "owner", "tick"):
         sub.add_parser(name)
-    sub.add_parser("report").add_argument("--samples", type=Path)
+    comparison = sub.add_parser("report").add_mutually_exclusive_group()
+    comparison.add_argument("--samples", type=Path)
+    comparison.add_argument("--compare", nargs=2, metavar=("REMINDER_ID", "BASELINE_FROM"))
     args = parser.parse_args()
     if args.data is None:
         root = Path(__file__).resolve().parent
@@ -30,7 +32,7 @@ def main():
         return
     if args.command == "report":
         samples = json.loads(args.samples.read_text()) if args.samples else None
-        result = report(path, samples)
+        result = report(path, samples, args.compare)
     else:
         payload = json.load(sys.stdin) if args.command in {"observe", "owner"} else None
         result = process(path, args.command, now, payload)

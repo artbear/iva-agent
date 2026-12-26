@@ -56,6 +56,16 @@ def waiting(row):
     )
 
 
+def needs_review(row):
+    return row["task_state"] in {"done", "removed"} and row["execution_status"] not in CLOSED
+
+
+def follow_execution(row):
+    if row["execution_status"] in CLOSED:
+        return False
+    return row["priority"] == "P0" or not needs_review(row)
+
+
 def reaction_slots(row, after):
     """Fold individual P1 repeats into a nearby Brief. Never delay first detection."""
     first = daylight(row["detected_at"], row["priority"])
@@ -87,7 +97,7 @@ def next_slot(row, after):
         return daylight(row["snooze_until"], priority)
     detected = row["detected_at"]
     after = max(after, detected - 1)
-    executing = row["execution_status"] not in CLOSED
+    executing = follow_execution(row)
     if priority == "P0":
         if waiting(row):
             for offset in (0, 900, 1800):
@@ -117,7 +127,7 @@ def reasons(row, at):
         labels.append("reaction")
         if row["priority"] == "P0":
             return labels
-    if row["execution_status"] not in CLOSED:
+    if follow_execution(row):
         if row["priority"] == "P0":
             labels.append("execution")
         elif not row["deadline"]:

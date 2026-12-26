@@ -5,13 +5,17 @@ from contextlib import contextmanager
 
 from adapters import tasks, telegram
 from evidence import ACTIONS, classify, transition
-from policy import CLOSED, DAY, HOUR, daylight, deadline_slots, instant, next_slot, waiting
+from policy import CLOSED, DAY, HOUR, daylight, deadline_slots, follow_execution, instant, next_slot, waiting
 import delivery
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run(
     id INTEGER PRIMARY KEY CHECK(id=1), started INTEGER NOT NULL,
     ends INTEGER NOT NULL, through INTEGER
+);
+CREATE TABLE scan(
+    slot INTEGER PRIMARY KEY, queued INTEGER NOT NULL, cutoff INTEGER, imported INTEGER,
+    reason TEXT, tracked INTEGER, checked INTEGER
 );
 CREATE TABLE IF NOT EXISTS incident(
     id INTEGER PRIMARY KEY, priority TEXT NOT NULL CHECK(priority IN ('P0','P1','P2')),
@@ -30,7 +34,8 @@ CREATE INDEX IF NOT EXISTS pending ON incident(next_notification);
 CREATE TABLE IF NOT EXISTS source(
     source TEXT NOT NULL, chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
     incident_id INTEGER NOT NULL REFERENCES incident, created_at INTEGER NOT NULL,
-    topic INTEGER, part INTEGER NOT NULL, PRIMARY KEY(source,chat,message_id,part)
+    topic INTEGER, part INTEGER NOT NULL, checked_through INTEGER,
+    PRIMARY KEY(source,chat,message_id,part)
 );
 CREATE TABLE IF NOT EXISTS evidence(
     id INTEGER PRIMARY KEY, incident_id INTEGER NOT NULL REFERENCES incident,
@@ -41,7 +46,7 @@ CREATE TABLE IF NOT EXISTS evidence(
 CREATE TABLE IF NOT EXISTS delivery(
     incident_id INTEGER NOT NULL REFERENCES incident, batch TEXT NOT NULL,
     scheduled_at INTEGER NOT NULL, calculated_at INTEGER NOT NULL, reasons TEXT NOT NULL,
-    superseded INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(incident_id,batch)
+    superseded INTEGER NOT NULL DEFAULT 0, verified_at INTEGER, PRIMARY KEY(incident_id,batch)
 );
 """
 
@@ -90,7 +95,7 @@ def update(db, iid, now, **fields):
     row.update(fields)
     fields["next_notification"] = next_slot(row, max(now - 1, row["last_notification"] or 0))
     if (row["priority"] == "P1" and row["deadline"] != before["deadline"]
-            and len(row["deadline"] or "") > 10 and row["execution_status"] not in CLOSED
+            and len(row["deadline"] or "") > 10 and follow_execution(row)
             and row["reaction_status"] not in {"SNOOZED", "DISMISSED"}):
         early, due, _ = deadline_slots(row["deadline"], "P1")
         if early < now < due and daylight(due, "P1") != due and daylight(now, "P1") == now:
@@ -205,7 +210,7 @@ def register(db, q, messages, now):
             VALUES(?,?,?,?,?,'WAITING',?)""",
             (q["priority"], q["type"], q["title"], msg["at"], now, status)).lastrowid
         update(db, iid, now)
-    db.execute("INSERT INTO source VALUES ('telegram',?,?,?,?,?,?)",
+    db.execute("INSERT INTO source VALUES ('telegram',?,?,?,?,?,?,NULL)",
                (cid, mid, iid, msg["at"], msg["topic"], part))
     record(db, iid, now, "source", "linked" if linked else "registered", msg["at"], cid, mid)
 
@@ -227,9 +232,12 @@ def apply_event(db, e, messages, now):
         return
     if decision in {"accepted", "partial", "delegated", "external", "proof", "promise"}:
         if row["execution_at"] and msg["at"] < row["execution_at"]:
+            # task-proof may have recorded completion after this Telegram reply.
+            decision = "answer" if decision == "proof" and e.get("answers_question") is True else "stale"
+    if row["reaction_at"] and msg["at"] < row["reaction_at"]:
+        # A later acknowledgement does not invalidate a substantive reply.
+        if decision == "ack" or (decision == "answer" and row["reaction_status"] == "ANSWERED"):
             decision = "stale"
-    if decision in {"answer", "ack"} and row["reaction_at"] and msg["at"] < row["reaction_at"]:
-        decision = "stale"
     proof = record(db, iid, now, e["kind"], decision, msg["at"], chat, mid, msg["attachment"])
     if not proof or decision not in ACTIONS:
         return
@@ -243,20 +251,74 @@ def apply_event(db, e, messages, now):
         if "reaction_status" in changes or "resume_status" in changes:
             changes.update(reaction_at=msg["at"], reaction_evidence=proof["id"])
         update(db, iid, now, **changes)
-        delivery.reconcile(db, incident(db, iid), msg["at"])
+        delivery.reconcile(db, incident(db, iid), msg["at"],
+                           answered=decision != "proof" or e.get("answers_question") is True,
+                           completed=decision == "proof" and "execution_status" in changes)
 
 
 def observe(db, packet, now):
-    through = instant(packet["through"])
+    cutoff = packet["through"]
+    through = cutoff // 1000 if type(cutoff) is int else instant(cutoff)
+    if type(cutoff) is int and len(str(cutoff)) != 13:
+        raise ValueError("expected Unix milliseconds")
     if through > now:
         raise ValueError("future observation")
     messages = telegram.history(packet["chats"], through)
     for q in packet["questions"]:
         register(db, q, messages, now)
+    tracked = {r["chat"] for r in active_sources(db)}
     for e in sorted(packet["events"], key=lambda e: (messages[e["chat_id"], e["id"]]["at"], e["id"])):
         apply_event(db, e, messages, now)
-    if packet.get("complete", True) is True:
+    complete = packet.get("complete") is True
+    checked = set(packet.get("checked", []))
+    if any(type(cid) is not int or not cid for cid in checked):
+        raise ValueError("invalid checked chat")
+    reason = "complete" if complete else packet.get("reason", "partial")
+    if not complete and reason not in {"partial", "scope", "limit", "error", "flood", "timeout"}:
+        raise ValueError("unknown scan reason")
+    if complete:
         db.execute("UPDATE run SET through=max(coalesce(through,0),?)", (through,))
+    db.executemany("""UPDATE source SET checked_through=max(coalesce(checked_through,0),?)
+                      WHERE chat=? AND created_at<=?""", [(through, cid, through) for cid in checked])
+    db.execute("""UPDATE scan SET cutoff=?,imported=?,reason=?,tracked=?,checked=?
+                  WHERE slot=(SELECT max(slot) FROM scan WHERE queued<=?)
+                  AND (cutoff IS NULL OR cutoff<?)""",
+               (through, now, reason, len(tracked), len(checked & tracked), through, through))
+
+
+def active_sources(db):
+    for row in db.execute("""SELECT i.*,s.chat,s.message_id,s.topic,s.part,s.checked_through,
+                                    s.created_at AS sent,
+                                    EXISTS(SELECT 1 FROM delivery d WHERE d.incident_id=i.id
+                                       AND d.superseded=0 AND d.verified_at IS NULL
+                                       AND d.calculated_at>coalesce(s.checked_through,0)) AS unchecked
+                             FROM incident i JOIN source s ON s.incident_id=i.id
+                             WHERE reaction_status!='DISMISSED'"""):
+        if row["unchecked"] or waiting(row) or row["reaction_status"] == "SNOOZED" or follow_execution(row):
+            yield row
+
+
+def queue(db, run, now):
+    slot = now // 1800
+    db.execute("INSERT OR IGNORE INTO scan(slot,queued) VALUES (?,?)", (slot, now))
+    previous = one(db, "SELECT * FROM scan WHERE slot<? ORDER BY slot DESC LIMIT 1", slot)
+    # Discovery uses tg-half's native per-chat cursors. Only replay missed imports.
+    result = {"active": True, "through": run["through"] or run["started"] - 1800}
+    if previous and previous["imported"] is None:
+        last = one(db, "SELECT max(cutoff) FROM scan WHERE slot<?", slot)[0]
+        result["retry_since"] = last or result["through"]
+    items = []
+    for row in active_sources(db):
+        item = {key: row[key] for key in ("id", "title", "chat", "message_id", "topic", "part",
+                                          "reaction_status", "execution_status", "task_id", "deadline")
+                if row[key] is not None}
+        item["since"] = max(row["sent"] - 1, (row["checked_through"] or 0) - 60)
+        items.append(item)
+    # Tasks and task-proof already supply descriptions in the same tg-half turn.
+    items.extend(dict(r) for r in db.execute(
+        "SELECT task_id FROM incident WHERE type='task' AND task_state='open' AND execution_status='OPEN'"))
+    result["items"] = items
+    return result
 
 
 def owner(db, command, now):
@@ -299,16 +361,8 @@ def process(path, command, now, payload=None):
         elif command not in {"tick", "queue"}:
             raise ValueError("invalid command")
         if command == "queue":
-            return {
-                "active": True, "through": run["through"] or run["started"] - 1800,
-                "items": [dict(row) for row in db.execute("""
-                    SELECT i.id,title,reaction_status,execution_status,task_id,task_state,
-                           deadline,s.chat,s.message_id,s.topic,s.part
-                    FROM incident i LEFT JOIN source s ON s.incident_id=i.id
-                    WHERE (reaction_status IN ('WAITING','SNOOZED')
-                       OR (reaction_status='ACKNOWLEDGED' AND accepted_at IS NULL)
-                       OR execution_status NOT IN ('NOT_REQUIRED','DONE','CANCELLED'))
-                       AND reaction_status IS NOT 'DISMISSED' ORDER BY i.id""")]
-            }
+            return queue(db, run, now)
         delivery.tick(db, now)
+        if command == "observe":
+            delivery.verify(db, now)
         return {"active": True}

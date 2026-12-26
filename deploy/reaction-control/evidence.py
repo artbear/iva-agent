@@ -47,7 +47,8 @@ def transition(row, kind, event):
         if kind == "promise" and event.get("deadline") and not row["task_due"]:
             deadline_slots(event["deadline"], row["priority"])
             changes["deadline"] = event["deadline"]
-    if kind == "answer" or (kind == "proof" and event.get("answers_question") is True):
+    if kind == "answer" or (kind == "proof" and event.get("answers_question") is True
+                            and reaction != "ANSWERED"):
         changes.update(reaction_status="ANSWERED", snooze_until=None, resume_status=None)
     elif reaction == "WAITING" and kind != "proof":
         key = "resume_status" if row["snooze_until"] else "reaction_status"
